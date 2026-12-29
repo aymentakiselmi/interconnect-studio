@@ -1,0 +1,20 @@
+/* Example plug-in for Interconnect Studio: the Moebius ladder M_n (a cycle of 2n vertices plus the n "diameters").
+   Load it in the page (Network card, Load plug-in) or with the command line: isfig --plugin mobius-ladder.plugin.js ... */
+InterconnectStudio.registerNetwork({
+  id: 'mobladder',
+  name: 'Möbius ladder',
+  ref: 'Möbius ladder',
+  group: 'My networks',
+  desc: 'A cycle on 2n vertices with a link between every vertex and the one opposite it. Cubic for n ≥ 3.',
+  params: [{ k: 'n', label: 'Half length n', min: 3, max: 64, def: 8, step: 1 }],
+  size: function (p) { return 2 * p.n; },
+  title: function (p) { return { name: 'Möbius ladder', base: 'M', sub: String(p.n) }; },
+  formula: { N: '2n', deg: '3', diam: '⌈n/2⌉' },
+  layouts: ['circular'],
+  gen: function (p) {
+    var N = 2 * p.n, edges = [], i;
+    for (i = 0; i < N; i++) edges.push([i, (i + 1) % N, 0]);           // rim links, kind 0
+    for (i = 0; i < p.n; i++) edges.push([i, i + p.n, 1]);             // rungs, kind 1
+    return { N: N, edges: edges, kinds: [{ name: 'rim' }, { name: 'rung' }] };
+  }
+});
