@@ -1,0 +1,106 @@
+# API
+
+Two interfaces: the **page object** `window.InterconnectStudio` (everything the page can do, driven from a script) and the **engine** `Net` (no page; also usable in Node).
+
+## The page object
+
+Available in the page (open `lib/studio.html`, then use the browser console or your own script). All functions that build something return a Promise.
+
+```js
+const A = window.InterconnectStudio;
+
+await A.set({ network: 'hypercube', params: { n: 4 }, layout: 'circular', caption: false, width: 88.9 });
+const pdf = await A.export('pdf');           // { name, mime, encoding: 'base64' | 'text', data }
+A.save(pdf);                                 // downloads it
+
+const m = await A.metrics();                 // diameter, girth, connectivity, bisection width, fault diameter, …
+const t = await A.table({ series: [{ network: 'hypercube', from: 3, to: 6 }], plot: { y: 'diameter', x: 'n' } });
+t.tex; t.csv; t.rows; t.chart;               // LaTeX, CSV, rows as objects, plot as SVG text
+const out = await A.run(paperDescription);   // { files: [...], log: [...], errors: [...] }
+```
+
+| Function | Does |
+|---|---|
+| `networks()` | list of `{ id, name, group, plugin, params, layouts }` |
+| `registerNetwork(def)`, `unregisterNetwork(id)` | plug-in networks (see `PLUGINS.md`) |
+| `loadPlugin(text)` | runs plug-in text, returns the ids it added |
+| `set(spec)` | builds one figure from the settings of `PAPER.md` ("Figures"); resolves with a summary `{ network, params, layout, vertices, links, faultyVertices, faultyLinks, symbol, file }`. It rejects with a readable error for anything wrong in `spec` |
+| `export(format, { name, epsPreview, tiffMode, compression })` | one file of the current figure (`svg`, `pdf`, `eps`, `tiff`, `png`, `tikz`, `dot`, `csv`, `json`, `graphml`, `mtx`, `sage`, `mpi4py`, `networkx`, `c`, `matrix`, `session`, `check`) |
+| `figure(spec, format, opts)` | `set` then `export` |
+| `metrics()` | exact summary of the current network, including bisection width and fault diameter |
+| `table(spec)` | comparison table: `{ tex, csv, rows, chart }` |
+| `panels(spec)` then `panelFile(format, { name })` | a multi-panel figure |
+| `run(paper, onLog)` | everything in a paper description; each item is independent, failures are listed in `errors` |
+| `session()` | the current session object (what "Save session" writes) |
+| `summary()` | the summary of the current figure |
+| `save(file)` | downloads a file object |
+| `Net` | the engine, below |
+
+`set` makes the page show the figure, so you can watch what a script does. The page's own controls and the script act on the same state; avoid using both at once.
+
+## The engine `Net`
+
+The same code runs in the page and in Node (`require('interconnect-studio').Net`). It does not touch the page. Each part is also exposed for direct use:
+
+```js
+const g = Net.build('hypercube', { n: 5 });     // graph: N, E, edges [[u,v,kind]], adj, inc, labels, kinds, bits, val, edgeId(u,v)
+Net.metrics(g, badVertices, badEdges)           // degrees, diameter, mean distance, … (fault arrays are optional: Uint8Array flags)
+Net.bfs(g, s, bv, be);  Net.shortestPath(g, s, t, bv, be);  Net.distMatrix(g)
+Net.runJob('summary', { spec: Net.toSpec(g), opts: { want: { bisect: true, fdiam: true } } })
+Net.runJob('conn',    { spec, opts })           // connectivity
+Net.runJob('bisect',  { spec, opts })           // bisection width
+Net.layout(g, 'circular')                       // { pos: [[x, y], …] }
+Net.Interop.toGraphML(g, { name }) / toMTX / toSage;   Net.Interop.parseAuto(text, filename)
+Net.mapProcesses(host, app, { slots, seed, ms }); Net.mapFiles(host, mapping)   // process mapping and rankfiles
+Net.mpi4pyScript(host, { name, file })          // MPI script for the topology
+Net.eulerStatus(g, { bv, be })                  // { kind: 'circuit'|'trail'|'trails'|'empty', odd, pieces, trails, links, isolated }
+Net.eulerian(g, { bv, be, from, laps, ms })     // the same plus walks (vertex lists), laps, note and check
+Net.verifyTrails(g, walks, bv, be)              // independent check: every fault-free link exactly once
+Net.runJob('euler', { spec, opts })             // Net.eulerian as a job
+Net.registerNetwork(def); Net.unregisterNetwork(id)
+Net.REG, Net.ORDER, Net.GROUPS, Net.LAYOUTS, Net.MAXN   // registry, library order, groups, layouts, vertex limit (5040)
+```
+
+The functions are documented by the comments in the engine source (`lib/engine.bundle.js`). The Node-only helpers `build(id, params)` (range-checked) and `loadPlugin(file)` are in `lib/index.js`.
+
+## Insights: `Insight`
+
+`require('interconnect-studio').Insight` (and `window.Insight` in the page) holds the descriptive, explanatory and critical analysis, the two live monitors and the chart renderer. It uses only the engine, so it needs no browser. Fault arguments `bv`, `be` are the same `Uint8Array` flags as for `Net.metrics`.
+
+```js
+const { Net, Insight: I, build } = require('interconnect-studio');
+const g = build('dragonfly', { a: 4, h: 2 });
+
+/* analysis */
+const d = I.describe(g, { bv, be, sources });     // degree, distance, ecc, link kinds, vertex and link load (shares, Gini, throughput bound), clustering, reach; per-vertex and per-link arrays
+const c = I.critical(g, d, { bv, be, top: 10 });  // cut vertices, bridges, the vertices and links whose loss hurts most, sorted load curve
+const a = I.attack(g, { element: 'vertex', strategies: ['random', 'hubs', 'isolate'], trials: 24, bv, be });   // failure curves from the faults given
+const s = I.scaling('hypercube', { n: 5 }, { maxN: 5040 });   // exact metrics as the first parameter grows
+I.moore.max(deg, diameter); I.moore.minDiameter(N, deg); I.moore.mean(N, deg);   // Moore bound helpers
+I.articulation(g, bv, be);                         // { cutVertices: [v…], bridges: [edge id…] }
+
+/* charts: one call, or step by step */
+const r = I.dashboard.run(g, { view: 'critical', theme: 'color', font: "Arial", element: 'link', bv, be });
+r.charts.forEach(ch => ch.message ? 0 : fs.writeFileSync(ch.id + '.svg', ch.svg));   // ch: { id, title, caption, svg, csv, table, meta, w, h } or { id, title, message }
+r.tiles.critical; r.reading;                       // key figures with a tone (ok, warn, crit) and plain-language sentences { view, tone, text }
+const ctx = I.dashboard.analyse(g, { views: ['describe', 'critical'], id: 'dragonfly', params: g.params });
+I.dashboard.build(['rank-v', 'attack-share'], ctx, 'print', { w: 560, fs: 12 });
+I.charts.render(spec, I.charts.theme('slide'), { w: 560 });   // spec types: bars, hbars, lines, heat
+
+/* live */
+const sim = I.liveSim(g, { load: 0.5, length: 4, pattern: 'uniform', bv, be });   // up to 1536 vertices
+sim.setLoad(1.2); sim.step(400); const smp = sim.sample();     // accepted, offered, latency, inflight, utilMax, util[] per link …
+const watch = I.watchTraffic(sim); watch(smp);                  // alerts: saturated, recovered, latency, dropped
+const atk = I.liveAttack(g, { element: 'vertex', strategy: 'isolate', kappa: 6 });
+atk.step();                                                     // { k, element, id, stats, events }; events: kappa, split, half, isolated, diam, mean
+```
+
+The same jobs run in the engine's worker interface: `Net.runJob('ins.describe' | 'ins.critical' | 'ins.attack' | 'ins.scaling' | 'ins.analyse', { spec, opts })`.
+
+Exact for networks up to a few hundred vertices; above that, distances and loads come from a sample of sources (`sampled` and `sources` in the result say so). Cut vertices, bridges and degrees are always exact. The page's **Insights** tab uses all of this; `lib/insight/ui.js` is its code. The page's `run` and the paper description accept `charts` items (`docs/PAPER.md`). After changing anything in `lib/insight/`, run `node tools/embed-insight.js` to copy it into `lib/studio.html`.
+
+## Command line
+
+`isfig charts <network> [name=value …]` writes the charts of a network as SVG and CSV (options: `--view`, `--only`, `--theme`, `--formats`, `--element`, `--faults-v`, `--faults-e`, `--random-v`, `--random-e`, `--seed`, `--trials`, `--sources`, `--sans`, `--json`). PDF and PNG files come from `isfig build` with a `charts` entry.
+
+`isfig --help` lists every command and option. `isfig build` works by loading `lib/studio.html` in a headless Chrome and calling `run` on the description, so what you get from the command line is what the page gives.
