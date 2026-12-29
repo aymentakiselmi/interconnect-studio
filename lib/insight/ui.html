@@ -1,0 +1,78 @@
+<!--@tab-->
+      <button type="button" role="tab" id="tab-insights" data-tab="insights" aria-selected="false" aria-controls="pane-insights">Insights</button>
+<!--@head-->
+    <div class="inshead card" id="insHead" hidden>
+      <h2 id="insTitle">Insights</h2>
+      <div class="seg" id="segInsShow" role="group" aria-label="What to show"><button type="button" data-v="charts" aria-pressed="true">Charts</button><button type="button" data-v="figure" aria-pressed="false">Figure</button></div>
+      <span class="spacer"></span>
+      <span class="stat" id="insStat" role="status"></span>
+    </div>
+<!--@stage-->
+    <div class="insstage card" id="insStage" hidden>
+      <div id="insStatic">
+        <div id="insBusy" class="insbusy" hidden><i></i><span id="insBusyText">Working…</span></div>
+        <div class="instiles" id="insTiles"></div>
+        <ul class="insread" id="insReading" aria-label="Reading"></ul>
+        <div class="insnotes" id="insNotes"></div>
+        <div class="insgrid" id="insGrid"></div>
+      </div>
+      <div id="insLive" hidden>
+        <div class="insliveh"><span class="pill tone-ok" id="insPill"><span class="ti" id="insPillIcon" aria-hidden="true">●</span><span id="insPillText">Ready</span></span><span class="hint" id="insLiveNote"></span></div>
+        <div class="instiles" id="insLiveTiles"></div>
+        <div class="insgrid" id="insLiveGrid"></div>
+        <ol class="inslog" id="insLog" aria-label="Alerts" aria-live="polite"></ol>
+      </div>
+    </div>
+    <div class="inszoom" id="insZoom" role="dialog" aria-modal="true" aria-labelledby="insZoomT" hidden>
+      <div class="box"><div class="top2"><h3 id="insZoomT"></h3><button class="btn" id="btnInsZoomX" type="button">Close</button></div><div id="insZoomB"></div></div>
+    </div>
+<!--@pane-->
+    <div class="pane" id="pane-insights" role="tabpanel" aria-labelledby="tab-insights" data-pane="insights" hidden>
+      <section class="card" aria-labelledby="h-ins">
+        <h2 id="h-ins">Insights</h2>
+        <p class="note" style="margin-top:0" id="insIntro"></p>
+        <div class="seg wide" id="segIns" role="group" aria-label="Kind of insight">
+          <button type="button" data-v="describe" aria-pressed="true" title="What the network is like">Describe</button><button type="button" data-v="explain" aria-pressed="false" title="Why the numbers are what they are">Explain</button><button type="button" data-v="critical" aria-pressed="false" title="Where the network is fragile">Critical</button><button type="button" data-v="live" aria-pressed="false" title="Live monitors">Live</button>
+        </div>
+      </section>
+      <section class="card" id="insCardRun" data-v="describe explain critical" aria-labelledby="h-insrun">
+        <h2 id="h-insrun">Analysis</h2>
+        <div class="row"><label for="selInsDetail">Detail</label><div class="ctl"><select id="selInsDetail"><option value="150">Quick (150 sources)</option><option value="0" selected>Normal (automatic)</option><option value="1500">Thorough (1500 sources)</option></select></div></div>
+        <div class="row" data-v="critical"><label for="selInsEl">Failures hit</label><div class="ctl"><select id="selInsEl"><option value="vertex">Vertices</option><option value="link">Links</option></select></div></div>
+        <div class="row" data-v="critical"><label for="selInsTr">Random runs</label><div class="ctl"><select id="selInsTr"><option value="10">Few (10)</option><option value="24" selected>Normal (24)</option><option value="60">Many (60)</option></select></div></div>
+        <div class="btns"><button class="btn primary" id="btnInsRun" type="button">Update</button><button class="btn" id="btnInsStop" type="button" hidden>Stop</button></div>
+        <p class="note" id="insMsg" role="status">The charts follow the network on screen, its faults and the figure style, and update when they change.</p>
+      </section>
+      <section class="card" id="insCardFig" data-v="describe explain critical" aria-labelledby="h-insfig">
+        <h2 id="h-insfig">Shade the figure</h2>
+        <div class="row"><label for="selInsShade">Shade</label><div class="ctl"><select id="selInsShade"><option value="none">Nothing</option><option value="vload">Vertices by traffic through them</option><option value="lload">Links by traffic</option><option value="cut">Cut vertices and bridges</option></select></div></div>
+        <p class="note" id="insShadeNote">Uniform traffic over shortest paths, as in the charts. Switch to Figure above the charts to see it.</p>
+      </section>
+      <section class="card" id="insCardExp" data-v="describe explain critical" aria-labelledby="h-insexp">
+        <h2 id="h-insexp">Export</h2>
+        <div class="btns"><button class="btn" id="btnInsZip" type="button" title="Every chart of this view as SVG and CSV">All as ZIP (SVG, CSV)</button><button class="btn" id="btnInsZipPdf" type="button" title="Every chart of this view as vector PDF, with SVG and CSV">ZIP with PDF</button></div>
+        <p class="note">Each chart also has its own SVG, PNG, PDF and CSV buttons. Charts use the figure style (Print, Colour, Slide) and lettering chosen for the figure.</p>
+      </section>
+      <section class="card" id="insCardMon" data-v="live" aria-labelledby="h-insmon">
+        <h2 id="h-insmon">Monitor</h2>
+        <div class="seg wide" id="segInsMon" role="group" aria-label="Monitor"><button type="button" data-v="traffic" aria-pressed="true">Traffic load</button><button type="button" data-v="failures" aria-pressed="false">Failures</button></div>
+        <p class="note" id="insMonNote"></p>
+      </section>
+      <section class="card" id="insCardTr" data-v="live" data-m="traffic" aria-labelledby="h-instr">
+        <h2 id="h-instr">Live traffic</h2>
+        <div class="row"><label for="selInsPat">Traffic</label><div class="ctl"><select id="selInsPat"></select></div></div>
+        <div class="row"><label for="rgInsLoad">Load</label><div class="ctl"><input type="range" id="rgInsLoad" min="0" max="100" value="40"><output id="ouInsLoad">0</output></div></div>
+        <div class="row"><label for="inInsLen">Packet</label><div class="ctl"><input type="number" id="inInsLen" min="1" max="64" value="4"><span class="hint">flits</span></div></div>
+        <div class="row"><label for="selInsSpeed">Speed</label><div class="ctl"><select id="selInsSpeed"><option value="4000">Slow</option><option value="16000" selected>Normal</option><option value="64000">Fast</option></select></div></div>
+        <div class="btns"><button class="btn primary" id="btnTrGo" type="button">Start</button><button class="btn" id="btnTrStep" type="button">Step</button><button class="btn" id="btnTrReset" type="button">Reset</button></div>
+        <p class="note" id="insTrMsg" role="status">Change the load while it runs. The line on the throughput chart is the limit set by the busiest link; past it the network saturates.</p>
+      </section>
+      <section class="card" id="insCardFl" data-v="live" data-m="failures" aria-labelledby="h-insfl">
+        <h2 id="h-insfl">Live failures</h2>
+        <div class="row"><label for="selInsFlEl">Failures hit</label><div class="ctl"><select id="selInsFlEl"><option value="vertex">Vertices</option><option value="link">Links</option></select></div></div>
+        <div class="row"><label for="selInsFlSt">Adversary</label><div class="ctl"><select id="selInsFlSt"><option value="random">Random</option><option value="hubs">Best-connected first</option><option value="isolate">Cut-off (isolates the weakest vertex)</option></select></div></div>
+        <div class="row"><label for="selInsFlSp">Speed</label><div class="ctl"><select id="selInsFlSp"><option value="900">Slow</option><option value="450" selected>Normal</option><option value="150">Fast</option></select></div></div>
+        <div class="btns"><button class="btn primary" id="btnFlGo" type="button">Start</button><button class="btn" id="btnFlStep" type="button">Step</button><button class="btn" id="btnFlReset" type="button">Reset</button></div>
+        <p class="note" id="insFlMsg" role="status">Faults appear on the figure as they happen. Reset puts back the faults you had marked.</p>
+      </section>
+    </div>
