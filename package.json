@@ -1,0 +1,13 @@
+{
+  "name": "interconnect-studio",
+  "version": "1.2.0",
+  "description": "Engine, command line and plug-in interface of Interconnect Studio: publication figures, tables and analysis for interconnection networks.",
+  "main": "lib/index.js",
+  "bin": { "isfig": "bin/isfig.js" },
+  "files": ["bin", "lib", "tools", "docs", "examples", "test", "README.md"],
+  "engines": { "node": ">=16" },
+  "scripts": { "test": "node test/smoke.js && node test/insight.js && node test/euler.js", "embed": "node tools/embed-insight.js && node tools/embed-euler.js" },
+  "dependencies": { "playwright-core": "^1.40.0" },
+  "license": "UNLICENSED",
+  "private": true
+}
