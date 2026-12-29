@@ -1,0 +1,101 @@
+'use strict';
+/* node test/euler.js : checks Eulerian circuits and trails against exhaustive search and on every network */
+const assert = require('assert');
+const lib = require('../lib/index.js');
+const { Net } = lib;
+let checks = 0; const ok = (c, m) => { assert.ok(c, m); checks++; };
+
+/* repeatable random numbers */
+let seed = 12345; const rnd = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+
+/* degrees of the fault-free part, computed here so that the test does not rely on the engine's own counting */
+function degrees(g, bv, be) {
+  const d = new Array(g.N).fill(0);
+  g.edges.forEach(([u, v], i) => { if (!(be && be[i]) && !(bv && (bv[u] || bv[v]))) { d[u]++; d[v]++; } });
+  return d;
+}
+
+/* exhaustive: the fewest trails that use every link once (up to 14 links) */
+function fewestTrails(links) {
+  const m = links.length, full = (1 << m) - 1, trail = new Uint8Array(full + 1), seen = new Set();
+  const grow = (mask, end) => {
+    trail[mask] = 1;
+    for (let i = 0; i < m; i++) {
+      if (mask & (1 << i)) continue;
+      const [u, v] = links[i];
+      for (const [a, b] of [[u, v], [v, u]]) {
+        if (a !== end) continue;
+        const next = mask | (1 << i), key = next * 64 + b;
+        if (!seen.has(key)) { seen.add(key); grow(next, b); }
+      }
+    }
+  };
+  for (let i = 0; i < m; i++) for (const e of links[i]) grow(1 << i, links[i][0] + links[i][1] - e);
+  const best = new Array(full + 1).fill(Infinity); best[0] = 0;
+  for (let mask = 1; mask <= full; mask++) {
+    const low = mask & -mask;
+    for (let sub = mask; sub; sub = (sub - 1) & mask) if ((sub & low) && trail[sub] && best[mask ^ sub] + 1 < best[mask]) best[mask] = best[mask ^ sub] + 1;
+  }
+  return best[full];
+}
+
+/* 1. random small graphs, with and without faults */
+let random = 0, kinds = {};
+while (random < 600) {
+  const N = 3 + Math.floor(rnd() * 6), edges = [], p = 0.2 + 0.6 * rnd();
+  for (let u = 0; u < N; u++) for (let v = u + 1; v < N; v++) if (rnd() < p) edges.push([u, v, 0]);
+  if (!edges.length || edges.length > 14) continue;
+  const g = Net.fromSpec({ id: 'custom', N, edges, labels: Array.from({ length: N }, (_, i) => String(i)) });
+  const bv = new Uint8Array(N), be = new Uint8Array(g.E);
+  if (random % 3 === 1) bv[Math.floor(rnd() * N)] = 1;
+  if (random % 3 === 2) be[Math.floor(rnd() * g.E)] = 1;
+  const live = g.edges.filter(([u, v], i) => !be[i] && !bv[u] && !bv[v]).map(e => [e[0], e[1]]);
+  const r = Net.eulerian(g, { bv, be });
+  const want = live.length ? fewestTrails(live) : 0;
+  ok(r.check.ok, 'random ' + random + ': ' + r.check.reason);
+  ok(r.walks.length === want && r.trails === want, 'random ' + random + ': ' + r.walks.length + ' walks, exhaustive search says ' + want);
+  const closed = r.walks.length === 1 && r.walks[0][0] === r.walks[0][r.walks[0].length - 1];
+  ok((r.kind === 'circuit') === closed, 'random ' + random + ': circuit flag');
+  kinds[r.kind] = (kinds[r.kind] || 0) + 1; random++;
+}
+ok(['circuit', 'trail', 'trails'].every(k => kinds[k] > 20), 'all three cases were exercised: ' + JSON.stringify(kinds));
+
+/* 2. the verifier rejects wrong answers */
+const q4 = lib.build('hypercube', { n: 4 }), c = Net.eulerian(q4).walks[0];
+ok(!Net.verifyTrails(q4, [c.slice(0, -1)]).ok, 'a missing link is noticed');
+ok(!Net.verifyTrails(q4, [c.concat(c[1])]).ok, 'a repeated link is noticed');
+ok(!Net.verifyTrails(q4, [[0, 3]]).ok, 'a step that is not a link is noticed');
+
+/* 3. every network in the library, at its default size, intact and with faults */
+let nets = 0;
+for (const id of Net.ORDER.filter(x => x !== 'custom')) {
+  const g = Net.build(id, Net.defaults(id));
+  for (const faulty of [false, true]) {
+    const bv = new Uint8Array(g.N), be = new Uint8Array(g.E);
+    if (faulty) { bv[Math.floor(rnd() * g.N)] = 1; be[Math.floor(rnd() * g.E)] = 1; }
+    const r = Net.eulerian(g, { bv, be }), d = degrees(g, bv, be), odd = d.filter(x => x % 2).length;
+    ok(r.check.ok, id + ': ' + r.check.reason);
+    ok(r.odd.length === odd, id + ': odd vertices');
+    if (r.pieces === 1) ok(r.walks.length === Math.max(1, odd / 2), id + ': ' + r.walks.length + ' walks for ' + odd + ' odd vertices');
+    else ok(r.walks.length >= r.pieces, id + ': at least one walk per piece');
+  }
+  nets++;
+}
+
+/* 4. circuits built from Hamiltonian cycles: every lap visits every vertex exactly once */
+for (const [id, p] of [['hypercube', { n: 4 }], ['hypercube', { n: 6 }], ['crossed', { n: 4 }], ['torus', { k: 4, n: 2 }]]) {
+  const g = lib.build(id, p), r = Net.eulerian(g, { laps: true, from: 3 });
+  ok(r.check.ok && r.laps >= 2 && r.walks[0][0] === 3, id + ': laps found (' + r.note + ')');
+  for (let i = 0; i < r.laps; i++) {
+    const lap = r.walks[0].slice(i * r.lapLength, (i + 1) * r.lapLength + 1);
+    ok(lap[0] === lap[lap.length - 1] && new Set(lap.slice(1)).size === g.N && lap.length === g.N + 1, id + ': lap ' + (i + 1));
+  }
+}
+const q5 = Net.eulerian(lib.build('hypercube', { n: 5 }), { laps: true });
+ok(q5.laps === 0 && q5.walks.length === 16 && /no Eulerian circuit/.test(q5.note), 'Q5: no circuit, so no laps');
+
+/* 5. the job interface, and a preferred start vertex */
+const job = Net.runJob('euler', { spec: Net.toSpec(q4), opts: { from: 9 } });
+ok(job.check.ok && job.walks[0][0] === 9 && job.walks[0][job.walks[0].length - 1] === 9, 'job with a start vertex');
+
+console.log('euler test passed (' + checks + ' checks; ' + random + ' random graphs ' + JSON.stringify(kinds) + '; ' + nets + ' networks)');
