@@ -1,0 +1,340 @@
+#!/usr/bin/env node
+'use strict';
+/* isfig: figures, tables and exports for interconnection networks, from the command line.
+ *
+ *   isfig build paper.json -o figures/        every figure, panel figure and table of a paper, in one command
+ *   isfig list                                the networks and their parameters
+ *   isfig info hypercube n=6 --full           facts about one network
+ *   isfig export crossed n=5 --format graphml write a graph file or an MPI script
+ *   isfig charts hypercube n=6 --view critical  descriptive, explanatory and critical charts (SVG and CSV)
+ *
+ * `list`, `info`, `export` and `charts` need only Node. `build` drives the Interconnect Studio page in a headless Chrome or
+ * Chromium, so that the PDF, EPS, TIFF and TikZ files are exactly what the page produces.
+ */
+const fs = require('fs'), path = require('path'), cp = require('child_process');
+const lib = require('../lib/index.js');
+const { Net } = lib;
+
+const HELP = `isfig ${lib.version}
+
+Usage
+  isfig build <paper.json> [-o DIR] [--plugin FILE]... [--chrome PATH] [--dry-run] [--quiet]
+  isfig <paper.json>                      same as build
+  isfig list [--plugin FILE]... [--json]
+  isfig info <network> [name=value ...] [--full] [--json] [--plugin FILE]...
+  isfig export <network> [name=value ...] --format F [-o FILE] [--plugin FILE]...
+        F is one of: graphml, mtx, sage, edgelist, dot, json, mpi4py
+  isfig charts <network> [name=value ...] [--view V] [--only ID,ID] [--theme T] [-o DIR] [--plugin FILE]...
+        V is describe, explain, critical or all (default); T is print (default), color or slide
+        faults: --faults-v 0001,0110  --faults-e 0000/0001  --random-v N  --random-e N  --seed S
+        --element vertex|link (what fails in the failure curves)  --formats svg,csv,txt  --sans  --trials N  --sources N
+
+Options
+  -o, --out PATH     output folder for build (default: ./figures) or charts (default: ./charts); output file for export (default: standard output)
+  --plugin FILE      run a plug-in file first (it adds a network); may be repeated. A plug-in is a program: trust it first.
+  --chrome PATH      Chrome or Chromium to use for build (also: environment variable ISFIG_CHROME or CHROME)
+  --dry-run          check the paper description and stop (no browser needed)
+  --full             info: also compute bisection width and fault diameter (slow for big networks)
+  --json             machine-readable output
+  --quiet            print only problems
+  -v, --version      print the version
+  -h, --help         this text
+
+Examples
+  isfig build paper.json -o figures/
+  isfig list
+  isfig info hypercube n=6 --full
+  isfig export crossed n=5 --format mpi4py -o topo_cq5.py
+  isfig build paper.json --plugin mobius-ladder.plugin.js
+  isfig charts dragonfly a=4 h=2 --view critical --theme color -o charts/
+  isfig charts hypercube n=6 --only rank-v,attack-share --random-v 2 --json
+`;
+
+function die(msg, code) { process.stderr.write('isfig: ' + msg + '\n'); process.exit(code || 1); }
+
+function parseArgs(argv) {
+  const a = { _: [], plugin: [], kv: {} };
+  for (let i = 0; i < argv.length; i++) {
+    const x = argv[i], need = () => { if (i + 1 >= argv.length) die('option ' + x + ' needs a value'); return argv[++i]; };
+    if (x === '-o' || x === '--out') a.out = need();
+    else if (x === '--plugin') a.plugin.push(need());
+    else if (x === '--chrome') a.chrome = need();
+    else if (x === '--format') a.format = need();
+    else if (x === '--timeout') a.timeout = +need();
+    else if (x === '--view') a.view = need();
+    else if (x === '--only') a.only = need().split(',').map(t => t.trim()).filter(Boolean);
+    else if (x === '--theme') a.theme = need();
+    else if (x === '--formats') a.formats = need().split(',').map(t => t.trim().toLowerCase()).filter(Boolean);
+    else if (x === '--element') a.element = need();
+    else if (x === '--faults-v') a.faultsV = need();
+    else if (x === '--faults-e') a.faultsE = need();
+    else if (x === '--random-v') a.randomV = +need();
+    else if (x === '--random-e') a.randomE = +need();
+    else if (x === '--seed') a.seed = +need();
+    else if (x === '--trials') a.trials = +need();
+    else if (x === '--sources') a.sources = +need();
+    else if (x === '--sans') a.sans = true;
+    else if (x === '--full') a.full = true;
+    else if (x === '--json') a.json = true;
+    else if (x === '--quiet') a.quiet = true;
+    else if (x === '--dry-run') a.dry = true;
+    else if (x === '-h' || x === '--help') a.help = true;
+    else if (x === '-v' || x === '--version') a.version = true;
+    else if (/^-/.test(x)) die('unknown option ' + x + '. Try --help.');
+    else if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(x)) { const k = x.slice(0, x.indexOf('=')); a.kv[k] = x.slice(x.indexOf('=') + 1); }
+    else a._.push(x);
+  }
+  return a;
+}
+
+function loadPlugins(files) {
+  const texts = [];
+  for (const f of files) {
+    let text;
+    try { text = fs.readFileSync(f, 'utf8'); } catch (e) { die('cannot read plug-in ' + f + ': ' + e.message); }
+    try { lib.loadPlugin(text, true); } catch (e) { die('plug-in ' + f + ' stopped with an error: ' + e.message); }
+    texts.push({ file: f, text });
+  }
+  return texts;
+}
+
+function paramsFrom(id, kv) {
+  const d = Net.REG[id]; if (!d || id === 'custom') die('unknown network "' + id + '". Run `isfig list`.');
+  const p = {}; for (const k of Object.keys(kv)) { const v = +kv[k]; if (!isFinite(v)) die('parameter ' + k + ' must be a number'); p[k] = v; }
+  return p;
+}
+function buildOrDie(id, params) { try { return lib.build(id, params); } catch (e) { die(e.message); } }
+
+/* ---------------------------------------------------------------- list, info, export */
+function cmdList(a) {
+  loadPlugins(a.plugin);
+  const nets = lib.InterconnectStudio.networks();
+  if (a.json) { console.log(JSON.stringify(nets, null, 1)); return; }
+  let group = '';
+  for (const n of nets) {
+    if (n.group !== group) { group = n.group; console.log('\n' + group); }
+    const ps = n.params.map(q => q.k + '=' + q.def + ' (' + q.min + '..' + q.max + ')').join('  ');
+    console.log('  ' + n.id.padEnd(14) + n.name.padEnd(34) + ps);
+  }
+  console.log();
+}
+function cmdInfo(a) {
+  loadPlugins(a.plugin);
+  const id = a._[1]; if (!id) die('info needs a network name. Try `isfig list`.');
+  const g = buildOrDie(id, paramsFrom(id, a.kv));
+  const r = Net.runJob('summary', { spec: Net.toSpec(g), opts: { want: a.full ? { bisect: true, fdiam: true } : {} } });
+  const out = { network: id, params: g.params, vertices: g.N, links: g.E, minDegree: r.minDeg, maxDegree: r.maxDeg, diameter: r.diameter, meanDistance: r.avg, girth: r.girth, bipartite: r.bipartite, connectivity: r.kappa, connectivityExact: r.kappaExact };
+  const eu = Net.eulerStatus(g);
+  out.eulerian = eu.kind; out.oddDegreeVertices = eu.odd.length; out.minimumTrails = eu.trails;
+  if (a.full) { out.bisectionWidth = r.bisect; out.bisectionExact = r.bisectExact; out.faultDiameter = r.fdiam; out.faultDiameterExact = r.fdiamExact; }
+  if (a.json) { console.log(JSON.stringify(out, null, 1)); return; }
+  const rows = [['network', Net.REG[id].name + ' ' + JSON.stringify(g.params)], ['vertices', out.vertices], ['links', out.links], ['degree', out.minDegree === out.maxDegree ? out.maxDegree : out.minDegree + ' to ' + out.maxDegree],
+    ['diameter', out.diameter], ['mean distance', out.meanDistance.toFixed(3)], ['girth', out.girth], ['bipartite', out.bipartite ? 'yes' : 'no'], ['connectivity', (out.connectivityExact ? '' : '<= ') + out.connectivity],
+    ['Eulerian', eu.kind === 'circuit' ? 'circuit' : eu.kind === 'trail' ? 'trail only (2 vertices of odd degree)' : eu.kind === 'empty' ? 'no links' : 'no (' + eu.odd.length + ' vertices of odd degree, ' + eu.trails + ' trails needed)']];
+  if (a.full) rows.push(['bisection width', (out.bisectionExact ? '' : '<= ') + out.bisectionWidth], ['fault diameter', out.faultDiameter == null ? '-' : (out.faultDiameterExact ? '' : '>= ') + out.faultDiameter]);
+  for (const [k, v] of rows) console.log(k.padEnd(18) + v);
+}
+function cmdExport(a) {
+  loadPlugins(a.plugin);
+  const id = a._[1]; if (!id) die('export needs a network name.');
+  const f = (a.format || '').toLowerCase(); if (!f) die('export needs --format (graphml, mtx, sage, edgelist, dot, json, mpi4py).');
+  const g = buildOrDie(id, paramsFrom(id, a.kv)), name = id + (Net.REG[id].params.length ? '-' + Net.REG[id].params.map(q => q.k + g.params[q.k]).join('-') : '');
+  let text;
+  if (f === 'graphml') text = Net.Interop.toGraphML(g, { name });
+  else if (f === 'mtx') text = Net.Interop.toMTX(g, { name });
+  else if (f === 'sage') text = Net.Interop.toSage(g, { name, title: name });
+  else if (f === 'edgelist') text = g.edges.map(e => g.labels[e[0]] + ' ' + g.labels[e[1]]).join('\n') + '\n';
+  else if (f === 'dot') text = 'graph "' + name + '" {\n' + g.edges.map(e => '  "' + g.labels[e[0]] + '" -- "' + g.labels[e[1]] + '";').join('\n') + '\n}\n';
+  else if (f === 'json') text = JSON.stringify({ network: id, parameters: g.params, vertices: g.labels, edges: g.edges.map(e => [e[0], e[1]]) }, null, 1) + '\n';
+  else if (f === 'mpi4py') text = Net.mpi4pyScript(g, { name, file: a.out ? path.basename(a.out) : 'topology.py' });
+  else die('unknown format "' + f + '". Known: graphml, mtx, sage, edgelist, dot, json, mpi4py.');
+  if (a.out) { fs.writeFileSync(a.out, text); if (!a.quiet) console.error('wrote ' + a.out + ' (' + g.N + ' vertices, ' + g.E + ' links)'); }
+  else process.stdout.write(text);
+}
+
+/* ---------------------------------------------------------------- charts: descriptive, explanatory and critical, no browser */
+const SERIF = "'STIX Two Text','Times New Roman',Times,serif", SANS = "Arial,Helvetica,'Liberation Sans','Nimbus Sans',sans-serif";
+function faultsFrom(g, a) {
+  const bv = new Uint8Array(g.N), be = new Uint8Array(g.E), idx = new Map(g.labels.map((l, i) => [String(l), i])), any = { v: 0, e: 0 };
+  const vi = l => { if (!idx.has(l)) die('unknown vertex "' + l + '" in the fault list. Vertices are named like ' + g.labels[0] + ', ' + g.labels[g.N - 1] + '.'); return idx.get(l); };
+  String(a.faultsV || '').split(',').filter(Boolean).forEach(l => { bv[vi(l.trim())] = 1; });
+  String(a.faultsE || '').split(',').filter(Boolean).forEach(p => {
+    const t = p.split('/'); if (t.length !== 2) die('a faulty link is written as two vertices joined by a slash: ' + g.labels[g.edges[0][0]] + '/' + g.labels[g.edges[0][1]]);
+    const u = vi(t[0].trim()), v = vi(t[1].trim()), j = g.edges.findIndex(e => (e[0] === u && e[1] === v) || (e[0] === v && e[1] === u));
+    if (j < 0) die('vertices ' + t[0] + ' and ' + t[1] + ' are not joined by a link.'); be[j] = 1;
+  });
+  const rnd = Net.rng(a.seed != null && isFinite(a.seed) ? a.seed | 0 : 1);
+  const pick = (n, pool) => { n = Math.min(n, pool.length); for (let i = 0; i < n; i++) { const j = i + Math.floor(rnd() * (pool.length - i)), t = pool[i]; pool[i] = pool[j]; pool[j] = t; } return pool.slice(0, n); };
+  if (a.randomV) pick(a.randomV, Array.from({ length: g.N }, (_, i) => i).filter(i => !bv[i])).forEach(i => { bv[i] = 1; });
+  if (a.randomE) pick(a.randomE, Array.from({ length: g.E }, (_, i) => i).filter(i => !be[i])).forEach(i => { be[i] = 1; });
+  for (let i = 0; i < g.N; i++) any.v += bv[i]; for (let i = 0; i < g.E; i++) any.e += be[i];
+  return { bv: any.v ? bv : undefined, be: any.e ? be : undefined, count: any };
+}
+function chartIds(D, a, die2) {
+  const all = D.ids, view = a.view || 'all';
+  if (a.only) { for (const id of a.only) if (all.indexOf(id) < 0) die2('unknown chart "' + id + '". Known: ' + all.join(', ') + '.'); return a.only; }
+  if (view === 'all') return all.slice();
+  if (!D.VIEWS[view]) die2('--view is describe, explain, critical or all.');
+  return D.VIEWS[view].slice();
+}
+function cmdCharts(a) {
+  loadPlugins(a.plugin);
+  const id = a._[1]; if (!id) die('charts needs a network name. Try `isfig list`.');
+  const g = buildOrDie(id, paramsFrom(id, a.kv)), D = lib.Insight.dashboard, theme = a.theme || 'print';
+  if (['print', 'color', 'slide'].indexOf(theme) < 0) die('--theme is print, color or slide.');
+  const el = a.element || 'vertex'; if (el !== 'vertex' && el !== 'link') die('--element is vertex or link.');
+  const formats = a.formats || ['svg', 'csv']; for (const f of formats) if (['svg', 'csv', 'txt'].indexOf(f) < 0) die('--formats can hold svg, csv and txt here. PDF and PNG files come from `isfig build` with a "charts" entry in the paper description.');
+  const ids = chartIds(D, a, die), f = faultsFrom(g, a), d = Net.REG[id], stem = id + (d.params.length ? '-' + d.params.map(q => q.k + g.params[q.k]).join('-') : '');
+  const res = D.run(g, { charts: ids, theme, font: a.sans ? SANS : SERIF, id: d.plugin ? null : id, params: g.params, bv: f.bv, be: f.be, element: el, sources: a.sources || 0, trials: a.trials || 24, noScaling: !!d.plugin, label: v => String(g.labels[v]) });
+  const outDir = a.out || 'charts', written = [], skipped = [];
+  if (!a.json || a.out) fs.mkdirSync(outDir, { recursive: true });
+  const put = (name, text) => { if (a.json && !a.out) return; fs.writeFileSync(path.join(outDir, name), text); written.push(name); };
+  for (const c of res.charts) {
+    if (c.message) { skipped.push({ id: c.id, why: c.message }); continue; }
+    if (formats.indexOf('svg') >= 0) put(stem + '-' + c.id + '.svg', '<?xml version="1.0" encoding="UTF-8"?>\n' + c.svg);
+    if (formats.indexOf('csv') >= 0) put(stem + '-' + c.id + '.csv', c.csv);
+  }
+  const views = ['describe', 'explain', 'critical'].filter(v => (res.tiles || {})[v] && ids.some(id => D.VIEWS[v].indexOf(id) >= 0));
+  const readText = (stem + '\n' + '='.repeat(stem.length) + '\n') + views.map(v => '\n' + v[0].toUpperCase() + v.slice(1) + '\n' + (res.tiles[v] || []).map(t => '  ' + t.label + ': ' + t.value + (t.sub ? ' (' + t.sub + ')' : '')).join('\n') + '\n' + res.reading.filter(l => l.view === v).map(l => '  - ' + l.text).join('\n') + '\n').join('');
+  if (formats.indexOf('txt') >= 0) put(stem + '-reading.txt', readText);
+  if (a.json) {
+    console.log(JSON.stringify({ network: id, params: g.params, vertices: g.N, links: g.E, faults: { vertices: f.count.v, links: f.count.e }, theme, tiles: res.tiles, reading: res.reading, charts: res.charts.map(c => c.message ? { id: c.id, title: c.title, notApplicable: c.message } : { id: c.id, title: c.title, caption: c.caption, table: c.table }), files: written }, null, 1));
+    return;
+  }
+  if (!a.quiet) {
+    console.log(readText);
+    console.log('Wrote ' + written.length + ' files to ' + outDir + (skipped.length ? '. Not applicable to this network: ' + skipped.map(s => s.id).join(', ') + '.' : '.'));
+  }
+}
+
+/* ---------------------------------------------------------------- paper description: checks that need no browser */
+const FIG_FORMATS = ['svg', 'pdf', 'eps', 'tiff', 'tif', 'png', 'tikz', 'tex', 'dot', 'csv', 'json', 'graphml', 'mtx', 'sage', 'mpi4py', 'networkx', 'c', 'matrix', 'session', 'check'];
+const PANEL_FORMATS = ['svg', 'pdf', 'eps', 'tiff', 'tif', 'png', 'tikz', 'tex', 'tikz-sub', 'subfig', 'check'];
+const TABLE_FORMATS = ['tex', 'csv', 'json', 'svg', 'pdf', 'png', 'eps', 'tiff', 'tif'];
+const CHART_FORMATS = ['svg', 'pdf', 'png', 'csv', 'txt'];
+function resolveGraphFiles(node, baseDir, problems, where) {
+  if (!node || typeof node !== 'object') return;
+  if (node.graph && typeof node.graph === 'object' && node.graph.file) {
+    try { node.graph = { text: fs.readFileSync(path.resolve(baseDir, node.graph.file), 'utf8'), filename: path.basename(node.graph.file) }; }
+    catch (e) { problems.push(where + ': cannot read graph file ' + node.graph.file + ' (' + e.message + ')'); }
+  }
+}
+function checkParams(id, params, where, problems) {
+  const d = Net.REG[id];
+  if (!d || id === 'custom') { problems.push(where + ': unknown network "' + id + '"' + (/[A-Za-z]/.test(String(id)) ? ' (a plug-in network needs --plugin)' : '')); return; }
+  try { lib.build(id, params || {}); } catch (e) { problems.push(where + ': ' + e.message); }
+}
+function checkPaper(paper, baseDir) {
+  const problems = [], names = {};
+  if (!paper || typeof paper !== 'object' || Array.isArray(paper)) return ['the paper description must be a JSON object'];
+  const top = ['name', 'defaults', 'figures', 'tables', 'panels', 'charts'];
+  for (const k of Object.keys(paper)) if (top.indexOf(k) < 0) problems.push('unknown entry "' + k + '" (known: ' + top.join(', ') + ')');
+  resolveGraphFiles(paper.defaults, baseDir, problems, 'defaults');
+  const note = (kind, spec, i, formats) => {
+    const nm = (spec && spec.name) || kind + ' ' + (i + 1), where = kind + ' "' + nm + '"';
+    if (!spec || typeof spec !== 'object') { problems.push(where + ': must be an object'); return null; }
+    const safe = String(nm).replace(/[^A-Za-z0-9 ._-]/g, '').trim() || 'figure';
+    if (names[safe.toLowerCase()]) problems.push(where + ': another output is already called "' + safe + '"'); names[safe.toLowerCase()] = 1;
+    for (const f of spec.formats || []) if (formats.indexOf(String(f).toLowerCase()) < 0) problems.push(where + ': unknown format "' + f + '" (known: ' + formats.join(', ') + ')');
+    return where;
+  };
+  (paper.figures || []).forEach((f, i) => {
+    const where = note('figure', f, i, FIG_FORMATS); if (!where) return;
+    resolveGraphFiles(f, baseDir, problems, where);
+    const net = f.network != null ? f.network : (paper.defaults || {}).network;
+    if (f.graph == null && (paper.defaults || {}).graph == null) { if (net == null) problems.push(where + ': says no "network"'); else checkParams(net, f.params, where, problems); }
+  });
+  (paper.panels || []).forEach((f, i) => {
+    const where = note('panels', f, i, PANEL_FORMATS); if (!where) return;
+    if (!Array.isArray(f.views) || !f.views.length) { problems.push(where + ': "views" must be a list'); return; }
+    resolveGraphFiles(f.defaults, baseDir, problems, where);
+    f.views.forEach((v, j) => { const w = where + ', view ' + (j + 1); resolveGraphFiles(v, baseDir, problems, w); if (v && v.graph == null && !(f.defaults && f.defaults.graph) && !(paper.defaults || {}).graph) checkParams(v.network != null ? v.network : (f.defaults || {}).network, v.params, w, problems); });
+  });
+  (paper.tables || []).forEach((t, i) => {
+    const where = note('table', t, i, TABLE_FORMATS); if (!where) return;
+    for (const n of t.networks || []) checkParams(n && n.network, n && n.params, where, problems);
+    for (const s of t.series || []) if (!s || !Net.REG[s.network]) problems.push(where + ': unknown network in series: ' + JSON.stringify(s && s.network));
+    if (!(t.networks || []).length && !(t.series || []).length) problems.push(where + ': give "networks" or "series"');
+  });
+  (paper.charts || []).forEach((f, i) => {
+    const where = note('charts', f, i, CHART_FORMATS); if (!where) return;
+    resolveGraphFiles(f, baseDir, problems, where);
+    const net = f.network != null ? f.network : (paper.defaults || {}).network;
+    if (f.graph == null && (paper.defaults || {}).graph == null) { if (net == null) problems.push(where + ': says no "network"'); else checkParams(net, f.params, where, problems); }
+    if (f.view != null && ['describe', 'explain', 'critical', 'all'].indexOf(f.view) < 0) problems.push(where + ': "view" is describe, explain, critical or all');
+    if (f.element != null && ['vertex', 'link'].indexOf(f.element) < 0) problems.push(where + ': "element" is vertex or link');
+    if (f.only != null) { if (!Array.isArray(f.only) || !f.only.length) problems.push(where + ': "only" is a list of chart names'); else for (const c of f.only) if (lib.Insight.dashboard.ids.indexOf(c) < 0) problems.push(where + ': unknown chart "' + c + '" (known: ' + lib.Insight.dashboard.ids.join(', ') + ')'); }
+  });
+  if (!(paper.figures || []).length && !(paper.panels || []).length && !(paper.tables || []).length && !(paper.charts || []).length) problems.push('the paper has no figures, panels, tables or charts');
+  return problems;
+}
+
+/* ---------------------------------------------------------------- browser */
+function findChrome(opt) {
+  const cands = [opt, process.env.ISFIG_CHROME, process.env.CHROME, process.env.CHROME_PATH].filter(Boolean);
+  for (const c of cands) { if (fs.existsSync(c)) return c; die('Chrome was not found at ' + c); }
+  const fixed = process.platform === 'darwin' ? ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/Applications/Chromium.app/Contents/MacOS/Chromium', '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge']
+    : process.platform === 'win32' ? [(process.env['PROGRAMFILES'] || 'C:\\Program Files') + '\\Google\\Chrome\\Application\\chrome.exe', (process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)') + '\\Google\\Chrome\\Application\\chrome.exe', (process.env['LOCALAPPDATA'] || '') + '\\Google\\Chrome\\Application\\chrome.exe', (process.env['PROGRAMFILES'] || 'C:\\Program Files') + '\\Microsoft\\Edge\\Application\\msedge.exe']
+      : ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/snap/bin/chromium', '/usr/bin/microsoft-edge'];
+  for (const f of fixed) if (f && fs.existsSync(f)) return f;
+  if (process.platform !== 'win32') for (const n of ['google-chrome', 'chromium', 'chromium-browser']) { const r = cp.spawnSync('which', [n], { encoding: 'utf8' }); if (r.status === 0 && r.stdout.trim()) return r.stdout.trim(); }
+  try { const pw = require('playwright-core'); const p = pw.chromium.executablePath(); if (p && fs.existsSync(p)) return p; } catch (e) { /* none */ }
+  return null;
+}
+
+async function cmdBuild(a) {
+  const file = a._[0] === 'build' ? a._[1] : a._[0];
+  if (!file) die('build needs the paper description: isfig build paper.json');
+  let paper; try { paper = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { die('cannot read ' + file + ': ' + e.message); }
+  const plugins = loadPlugins(a.plugin), problems = checkPaper(paper, path.dirname(path.resolve(file)));
+  if (problems.length) { process.stderr.write('isfig: the paper description has problems:\n'); for (const p of problems) process.stderr.write('  - ' + p + '\n'); process.exit(2); }
+  if (a.dry) { if (!a.quiet) console.log('The paper description is fine: ' + ((paper.figures || []).length + ' figures, ' + (paper.panels || []).length + ' panel figures, ' + (paper.tables || []).length + ' tables, ' + (paper.charts || []).length + ' chart sets.')); return; }
+  const outDir = a.out || 'figures';
+  let pw; try { pw = require('playwright-core'); } catch (e) { die('the package playwright-core is missing. Run `npm install` in the isfig folder.'); }
+  const exe = findChrome(a.chrome);
+  if (!exe) die('no Chrome or Chromium was found. Install one, or give its path with --chrome PATH (or the environment variable ISFIG_CHROME).');
+  const args = ['--disable-gpu', '--font-render-hinting=none']; if (typeof process.getuid === 'function' && process.getuid() === 0) args.push('--no-sandbox');
+  let browser;
+  try { browser = await pw.chromium.launch({ executablePath: exe, headless: true, args }); } catch (e) { die('Chrome could not be started (' + exe + '): ' + String(e.message).split('\n')[0]); }
+  let result;
+  try {
+    const page = await browser.newPage({ viewport: { width: 1400, height: 1000 } });
+    page.setDefaultTimeout(0);
+    await page.route('**/*', r => (r.request().url().startsWith('file:') || r.request().url().startsWith('blob:') || r.request().url().startsWith('data:')) ? r.continue() : r.abort());
+    const errs = []; page.on('pageerror', e => errs.push(String(e)));
+    await page.goto('file://' + path.resolve(__dirname, '../lib/studio.html').split(path.sep).join('/'));
+    await page.waitForFunction('window.InterconnectStudio && window.InterconnectStudio.run', null, { timeout: 60000 });
+    for (const p of plugins) {
+      try { await page.evaluate(t => window.InterconnectStudio.loadPlugin(t), p.text); } catch (e) { die('plug-in ' + p.file + ' failed in the page: ' + e.message); }
+    }
+    await page.exposeFunction('__isfigLog', s => { if (!a.quiet) console.log('  ' + s); });
+    const limit = (a.timeout || 3600) * 1000;
+    const work = page.evaluate(p => window.InterconnectStudio.run(p, s => window.__isfigLog(s)), paper);
+    result = await Promise.race([work, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out after ' + (limit / 1000) + ' s')), limit))]);
+    if (errs.length) result.pageErrors = errs;
+  } catch (e) {
+    await browser.close().catch(() => {}); die('the build stopped: ' + String(e.message).split('\n')[0]);
+  }
+  await browser.close().catch(() => {});
+  fs.mkdirSync(outDir, { recursive: true });
+  for (const f of result.files) fs.writeFileSync(path.join(outDir, f.name), f.encoding === 'base64' ? Buffer.from(f.data, 'base64') : f.data);
+  fs.writeFileSync(path.join(outDir, 'build-log.txt'), result.log.join('\n') + '\n');
+  if (!a.quiet) console.log('Wrote ' + result.files.length + ' files to ' + outDir + (result.errors.length ? '; ' + result.errors.length + ' item(s) failed.' : '.'));
+  for (const e of result.errors) process.stderr.write('isfig: ' + e.job + ': ' + e.message + '\n');
+  if (result.pageErrors) for (const e of result.pageErrors) process.stderr.write('isfig: page error: ' + e + '\n');
+  process.exit(result.errors.length ? 1 : 0);
+}
+
+/* ---------------------------------------------------------------- main */
+(async function main() {
+  const a = parseArgs(process.argv.slice(2));
+  if (a.version) { console.log(lib.version); return; }
+  if (a.help || !a._.length) { process.stdout.write(HELP); return; }
+  const cmd = a._[0];
+  if (cmd === 'list') return cmdList(a);
+  if (cmd === 'info') return cmdInfo(a);
+  if (cmd === 'export') return cmdExport(a);
+  if (cmd === 'charts') return cmdCharts(a);
+  if (cmd === 'build' || /\.json$/i.test(cmd)) return cmdBuild(a);
+  die('unknown command "' + cmd + '". Try --help.');
+})().catch(e => die(e && e.stack ? e.stack.split('\n').slice(0, 3).join(' | ') : String(e)));
