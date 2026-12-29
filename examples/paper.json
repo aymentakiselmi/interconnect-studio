@@ -1,0 +1,42 @@
+{
+  "name": "example-paper",
+  "defaults": { "style": "print", "width": 88.9, "caption": false, "journal": "ieee", "dpi": 600 },
+
+  "figures": [
+    { "name": "fig1-hypercube", "network": "hypercube", "params": { "n": 4 }, "layout": "circular",
+      "formats": ["pdf", "eps", "tiff", "tikz", "check"] },
+
+    { "name": "fig2-cycle-12", "network": "crossed", "params": { "n": 4 },
+      "highlight": { "cycle": 12 }, "formats": ["pdf", "tikz"] },
+
+    { "name": "fig3-faults-and-route", "network": "hypercube", "params": { "n": 4 },
+      "faults": { "vertices": ["0101"], "randomVertices": 2, "seed": 3 },
+      "source": "0000", "target": "1111", "show": "short", "formats": ["pdf"] },
+
+    { "name": "fig5-cube-3d", "network": "hypercube", "params": { "n": 4 }, "layout": "3d",
+      "view3d": { "yaw": 32, "pitch": 24 }, "formats": ["pdf"] },
+
+    { "name": "fig6-own-graph", "graph": { "file": "prism.edges" }, "formats": ["pdf"] }
+  ],
+
+  "panels": [
+    { "name": "fig4-three-cubes", "columns": 3, "width": 181.9,
+      "views": [
+        { "network": "hypercube", "params": { "n": 3 }, "title": "Q3" },
+        { "network": "crossed",   "params": { "n": 3 }, "title": "CQ3" },
+        { "network": "folded",    "params": { "n": 3 }, "title": "FQ3" }
+      ],
+      "formats": ["pdf", "tikz", "tikz-sub"] }
+  ],
+
+  "tables": [
+    { "name": "table1-comparison",
+      "series": [ { "network": "hypercube", "from": 3, "to": 7 },
+                  { "network": "crossed",   "from": 3, "to": 7 },
+                  { "network": "folded",    "from": 3, "to": 7 } ],
+      "columns": ["N", "E", "deg", "diameter", "cost", "kappa", "bisect", "fdiam"],
+      "caption": "Hypercube variants of the same dimension.", "label": "tab:variants",
+      "plot": { "y": "diameter", "x": "n" },
+      "formats": ["tex", "csv", "json", "pdf"] }
+  ]
+}

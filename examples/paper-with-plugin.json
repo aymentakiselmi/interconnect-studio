@@ -1,0 +1,12 @@
+{
+  "name": "plugin-example",
+  "defaults": { "style": "print", "width": 88.9, "caption": false },
+  "figures": [
+    { "name": "mobius-ladder-8", "network": "mobladder", "params": { "n": 8 }, "formats": ["pdf", "tikz"] }
+  ],
+  "tables": [
+    { "name": "ladders-vs-cubes",
+      "networks": [ { "network": "mobladder", "params": { "n": 8 } }, { "network": "hypercube", "params": { "n": 4 } } ],
+      "columns": ["N", "E", "deg", "diameter", "cost", "kappa"], "formats": ["tex"] }
+  ]
+}

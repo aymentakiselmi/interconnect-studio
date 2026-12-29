@@ -1,0 +1,8 @@
+{
+  "name": "charts-example",
+  "charts": [
+    { "name": "q6-critical", "network": "hypercube", "params": { "n": 6 }, "view": "critical", "formats": ["svg", "pdf", "csv", "txt"] },
+    { "name": "df-explain", "network": "dragonfly", "params": { "a": 4, "h": 2 }, "view": "explain", "style": "color", "formats": ["svg", "png"] },
+    { "name": "q6-two-faults", "network": "hypercube", "params": { "n": 6 }, "faults": { "randomVertices": 2, "seed": 3 }, "only": ["attack-share", "attack-reach"], "formats": ["svg", "csv"] }
+  ]
+}
