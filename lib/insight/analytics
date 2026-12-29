@@ -1,0 +1,436 @@
+/* Interconnect Studio Insight, part 1: analysis.
+   Descriptive features, explanatory comparisons, critical-element analysis and failure/attack curves.
+   No DOM access: the same code runs in the page (in a background worker), in Node and in `isfig`.
+   Every function takes a graph made by the engine (`Net.build`) and optional fault flags `bv` (vertices) and `be` (links),
+   the same Uint8Array flags that the page keeps in `S.bv` and `S.be`. */
+(function (root) {
+  'use strict';
+  function install(Net, I) {
+    var rng = Net.rng, now = Net.now || function () { return Date.now(); };
+
+    /* ------------------------------------------------------------ small helpers */
+    function live(g, bv) { var a = [], i; for (i = 0; i < g.N; i++) if (!(bv && bv[i])) a.push(i); return a; }
+    function countOf(flags, n) { var c = 0, i; if (flags) for (i = 0; i < n; i++) if (flags[i]) c++; return c; }
+    function gini(values) {
+      var a = Array.prototype.slice.call(values).sort(function (x, y) { return x - y; }), n = a.length, s = 0, w = 0, i;
+      if (!n) return 0;
+      for (i = 0; i < n; i++) { s += a[i]; w += (i + 1) * a[i]; }
+      return s > 0 ? (2 * w) / (n * s) - (n + 1) / n : 0;
+    }
+    function sum(a) { var s = 0, i; for (i = 0; i < a.length; i++) s += a[i]; return s; }
+    function maxOf(a) { var m = -Infinity, i; for (i = 0; i < a.length; i++) if (a[i] > m) m = a[i]; return m; }
+    function minOf(a) { var m = Infinity, i; for (i = 0; i < a.length; i++) if (a[i] < m) m = a[i]; return m; }
+    /* histogram with k equal bins; a constant sample gives one bin and uniform: true */
+    function bins(values, k) {
+      var lo = minOf(values), hi = maxOf(values), n = values.length, i, c;
+      if (!n) return { lo: 0, hi: 0, counts: [], edges: [0], uniform: true };
+      if (!(hi - lo > 1e-9 * Math.max(1, Math.abs(hi)))) return { lo: lo, hi: hi, counts: [n], edges: [lo, hi], uniform: true };
+      c = new Array(k); for (i = 0; i < k; i++) c[i] = 0;
+      for (i = 0; i < n; i++) { var b = Math.floor((values[i] - lo) / (hi - lo) * k); if (b >= k) b = k - 1; c[b]++; }
+      var e = []; for (i = 0; i <= k; i++) e.push(lo + (hi - lo) * i / k);
+      return { lo: lo, hi: hi, counts: c, edges: e, uniform: false };
+    }
+    function sampleIndices(list, want, seed) {
+      if (!want || want >= list.length) return list.slice();
+      var rnd = rng(seed || 1), pool = list.slice(), i, out = [];
+      for (i = 0; i < want; i++) { var j = i + Math.floor(rnd() * (pool.length - i)), t = pool[i]; pool[i] = pool[j]; pool[j] = t; out.push(pool[i]); }
+      return out.sort(function (a, b) { return a - b; });
+    }
+
+    /* compressed adjacency of the surviving network: off, nb (neighbour) and ei (edge id of each entry) */
+    function adjacency(g, bv, be) {
+      var N = g.N, off = new Int32Array(N + 1), tot = 0, i, j, a, ie, k, nb, ei;
+      if (!bv && !be && g._insAdj) return g._insAdj;
+      for (i = 0; i < N; i++) {
+        off[i] = tot; if (bv && bv[i]) continue;
+        a = g.adj[i]; ie = g.inc[i];
+        for (j = 0; j < a.length; j++) if (!(bv && bv[a[j]]) && !(be && be[ie[j]])) tot++;
+      }
+      off[N] = tot; nb = new Int32Array(tot); ei = new Int32Array(tot); k = 0;
+      for (i = 0; i < N; i++) {
+        if (bv && bv[i]) continue;
+        a = g.adj[i]; ie = g.inc[i];
+        for (j = 0; j < a.length; j++) if (!(bv && bv[a[j]]) && !(be && be[ie[j]])) { nb[k] = a[j]; ei[k] = ie[j]; k++; }
+      }
+      var A = { off: off, nb: nb, ei: ei };
+      if (!bv && !be) g._insAdj = A;
+      return A;
+    }
+
+    /* ------------------------------------------------------------ the all-sources sweep (Brandes) */
+    /* One breadth-first search per source gives, together: the distance distribution, eccentricities, closeness, the number
+       of vertices at each distance from each source, vertex betweenness and the traffic on every directed link when each
+       node sends one unit spread evenly over its destinations and over all shortest paths. With `sources` set (and fewer
+       than the surviving vertices) a seeded sample of sources is used and totals are scaled up. */
+    function sweep(g, o) {
+      o = o || {};
+      var N = g.N, E = g.E, A = adjacency(g, o.bv, o.be), off = A.off, nb = A.nb, ei = A.ei, lv = live(g, o.bv), M = lv.length;
+      var srcs = o.sources > 0 && o.sources < M ? sampleIndices(lv, o.sources, o.seed) : lv, sampled = srcs.length < M;
+      var dist = new Int32Array(N), order = new Int32Array(N), sigma = new Float64Array(N), delta = new Float64Array(N);
+      var bc = new Float64Array(N), dload = new Float64Array(2 * E), ecc = new Int32Array(N).fill(-1), trans = new Float64Array(N);
+      var hist = [0], levels = [], pairsReached = 0, s, i, k, j, h, t, u, w, p;
+      for (s = 0; s < srcs.length; s++) {
+        var src = srcs[s];
+        dist.fill(-1); sigma.fill(0); delta.fill(0);
+        h = 0; t = 0; dist[src] = 0; sigma[src] = 1; order[t++] = src;
+        while (h < t) {
+          u = order[h++];
+          for (j = off[u]; j < off[u + 1]; j++) {
+            w = nb[j];
+            if (dist[w] < 0) { dist[w] = dist[u] + 1; order[t++] = w; }
+            if (dist[w] === dist[u] + 1) sigma[w] += sigma[u];
+          }
+        }
+        var far = t > 1 ? dist[order[t - 1]] : 0, lc = new Array(far + 1), tr = 0;
+        for (k = 0; k <= far; k++) lc[k] = 0;
+        for (k = 0; k < t; k++) { lc[dist[order[k]]]++; tr += dist[order[k]]; }
+        for (k = 1; k <= far; k++) { while (hist.length <= k) hist.push(0); hist[k] += lc[k]; }
+        levels.push(lc); ecc[src] = far; trans[src] = tr; pairsReached += t - 1;
+        for (k = t - 1; k > 0; k--) {
+          w = order[k]; var coef = (1 + delta[w]) / sigma[w];
+          for (j = off[w]; j < off[w + 1]; j++) {
+            p = nb[j];
+            if (dist[p] === dist[w] - 1) {
+              var c = sigma[p] * coef, e = ei[j];
+              delta[p] += c; dload[2 * e + (g.edges[e][0] === p ? 0 : 1)] += c;
+            }
+          }
+          bc[w] += delta[w];
+        }
+      }
+      var scale = sampled ? M / srcs.length : 1, avgDest = srcs.length ? pairsReached / srcs.length : 0, dn = Math.max(1, avgDest);
+      for (i = 0; i < hist.length; i++) hist[i] *= scale;
+      var vtx = new Float64Array(N), ch = new Float64Array(2 * E), edge = new Float64Array(E), cn = M > 2 ? scale / ((M - 1) * (M - 2)) : 0;
+      for (i = 0; i < N; i++) vtx[i] = bc[i] * cn;
+      for (i = 0; i < 2 * E; i++) ch[i] = dload[i] * scale / dn;
+      for (i = 0; i < E; i++) edge[i] = ch[2 * i] + ch[2 * i + 1];
+      /* vertices at each distance from a source: smallest, mean and largest over the sources */
+      var D = hist.length - 1, rMin = [], rMax = [], rMean = [];
+      for (k = 0; k <= D; k++) {
+        var mn = Infinity, mx = 0, sm = 0;
+        for (i = 0; i < levels.length; i++) { var cnt = k < levels[i].length ? levels[i][k] : 0; if (cnt < mn) mn = cnt; if (cnt > mx) mx = cnt; sm += cnt; }
+        rMin.push(levels.length ? mn : 0); rMax.push(mx); rMean.push(levels.length ? sm / levels.length : 0);
+      }
+      /* the same, cumulative: vertices within k hops, smallest, mean and largest over the sources */
+      var cMin = [], cMax = [], cMean = [];
+      for (k = 0; k <= D; k++) {
+        var cmn = Infinity, cmx = 0, csm = 0;
+        for (i = 0; i < levels.length; i++) { var cu = 0, jj; for (jj = 0; jj <= k && jj < levels[i].length; jj++) cu += levels[i][jj]; if (cu < cmn) cmn = cu; if (cu > cmx) cmx = cu; csm += cu; }
+        cMin.push(levels.length ? cmn : 0); cMax.push(cmx); cMean.push(levels.length ? csm / levels.length : 0);
+      }
+      return { N: M, sources: srcs.length, sampled: sampled, hist: hist, pairs: sum(hist), ecc: ecc, trans: trans, vertex: vtx, channel: ch, edge: edge, reach: { min: rMin, mean: rMean, max: rMax, cumMin: cMin, cumMean: cMean, cumMax: cMax }, avgDest: avgDest, live: lv, srcList: srcs };
+    }
+
+    /* ------------------------------------------------------------ components and sampled distances */
+    function components(g, bv, be) {
+      var N = g.N, A = adjacency(g, bv, be), off = A.off, nb = A.nb, comp = new Int32Array(N).fill(-1), q = new Int32Array(N), sizes = [], i, h, t, u, j, c = 0;
+      for (i = 0; i < N; i++) {
+        if ((bv && bv[i]) || comp[i] >= 0) continue;
+        h = 0; t = 0; comp[i] = c; q[t++] = i;
+        while (h < t) { u = q[h++]; for (j = off[u]; j < off[u + 1]; j++) if (comp[nb[j]] < 0) { comp[nb[j]] = c; q[t++] = nb[j]; } }
+        sizes.push(t); c++;
+      }
+      var big = 0; for (i = 1; i < sizes.length; i++) if (sizes[i] > sizes[big]) big = i;
+      return { comp: comp, sizes: sizes, count: sizes.length, giant: sizes.length ? sizes[big] : 0, giantId: big };
+    }
+    /* Connectedness and distances of the surviving network. Distances come from `sources` breadth-first searches inside the
+       largest component (all of it when it is smaller): the mean is an estimate, the diameter a lower bound unless exact. */
+    function pathStats(g, bv, be, o) {
+      o = o || {};
+      var N = g.N, cs = components(g, bv, be), M = N - countOf(bv, N), A = adjacency(g, bv, be), off = A.off, nb = A.nb;
+      var res = { live: M, comps: cs.count, connected: cs.count <= 1, giant: cs.giant, share: M ? cs.giant / M : 0, reach: 0, mean: null, diameter: 0, exact: true };
+      var tp = 0, i; for (i = 0; i < cs.sizes.length; i++) tp += cs.sizes[i] * (cs.sizes[i] - 1);
+      res.reach = M > 1 ? tp / (M * (M - 1)) : 1;
+      if (cs.giant < 2) return res;
+      var members = []; for (i = 0; i < N; i++) if (cs.comp[i] === cs.giantId) members.push(i);
+      var want = o.sources > 0 && o.sources < members.length ? o.sources : 0, srcs = want ? sampleIndices(members, want, (o.seed || 1) + M * 7919) : members;
+      res.exact = !want;
+      var dist = new Int32Array(N), q = new Int32Array(N), tot = 0, cnt = 0, dmax = 0, farV = -1, s, h, t, u, j;
+      function bfs(src) {
+        dist.fill(-1); h = 0; t = 0; dist[src] = 0; q[t++] = src;
+        while (h < t) { u = q[h++]; for (j = off[u]; j < off[u + 1]; j++) if (dist[nb[j]] < 0) { dist[nb[j]] = dist[u] + 1; q[t++] = nb[j]; } }
+        return dist[q[t - 1]];
+      }
+      for (s = 0; s < srcs.length; s++) {
+        var e = bfs(srcs[s]); if (e > dmax) { dmax = e; farV = q[t - 1]; }
+        for (i = 0; i < t; i++) tot += dist[q[i]]; cnt += t - 1;
+      }
+      if (want && farV >= 0) { var e2 = bfs(farV); if (e2 > dmax) dmax = e2; } /* double sweep: a better lower bound */
+      res.mean = cnt ? tot / cnt : null; res.diameter = dmax;
+      return res;
+    }
+
+    /* ------------------------------------------------------------ clustering, cut vertices, bridges */
+    function clustering(g, bv, be) {
+      var N = g.N, A = adjacency(g, bv, be), off = A.off, nb = A.nb, mark = new Int32Array(N).fill(-1), cc = [], tri = 0, v, j, k, any = false;
+      for (v = 0; v < N; v++) {
+        if (bv && bv[v]) continue;
+        var d = off[v + 1] - off[v]; if (d < 2) { cc.push(0); continue; }
+        for (j = off[v]; j < off[v + 1]; j++) mark[nb[j]] = v;
+        var t = 0;
+        for (j = off[v]; j < off[v + 1]; j++) { var x = nb[j]; for (k = off[x]; k < off[x + 1]; k++) if (mark[nb[k]] === v) t++; }
+        tri += t / 2; if (t) any = true;
+        cc.push(t / (d * (d - 1)));
+      }
+      return { values: cc, mean: cc.length ? sum(cc) / cc.length : 0, triangles: Math.round(tri / 3), any: any };
+    }
+    /* cut vertices and bridges of the surviving network (iterative depth-first search, no recursion limit) */
+    function articulation(g, bv, be) {
+      var N = g.N, A = adjacency(g, bv, be), off = A.off, nb = A.nb, ei = A.ei, disc = new Int32Array(N).fill(-1), low = new Int32Array(N), par = new Int32Array(N).fill(-1), parE = new Int32Array(N).fill(-1);
+      var it = new Int32Array(N), stack = new Int32Array(N), isCut = new Uint8Array(N), bridges = [], time = 0, r, sp, u, v;
+      for (r = 0; r < N; r++) {
+        if ((bv && bv[r]) || disc[r] >= 0) continue;
+        var rootKids = 0; sp = 0; stack[sp++] = r; disc[r] = low[r] = time++; it[r] = off[r];
+        while (sp) {
+          u = stack[sp - 1];
+          if (it[u] < off[u + 1]) {
+            var j = it[u]++; v = nb[j];
+            if (disc[v] < 0) { par[v] = u; parE[v] = ei[j]; disc[v] = low[v] = time++; it[v] = off[v]; stack[sp++] = v; if (u === r) rootKids++; }
+            else if (ei[j] !== parE[u] && disc[v] < low[u]) low[u] = disc[v];
+          } else {
+            sp--;
+            if (sp) {
+              var pu = stack[sp - 1]; if (low[u] < low[pu]) low[pu] = low[u];
+              if (low[u] > disc[pu]) bridges.push(parE[u]);
+              if (pu !== r && low[u] >= disc[pu]) isCut[pu] = 1;
+            }
+          }
+        }
+        if (rootKids > 1) isCut[r] = 1;
+      }
+      var cuts = []; for (v = 0; v < N; v++) if (isCut[v]) cuts.push(v);
+      return { cutVertices: cuts, bridges: bridges };
+    }
+
+    /* ------------------------------------------------------------ descriptive features */
+    function describe(g, o) {
+      o = o || {};
+      var t0 = now(), bv = o.bv, be = o.be, N = g.N, E = g.E, sw = sweep(g, { bv: bv, be: be, sources: o.sources || (g.N > 1600 ? 700 : 0), seed: o.seed });
+      var lv = sw.live, M = lv.length, i, k, degs = [], dh = [];
+      var A = adjacency(g, bv, be), eAlive = 0;
+      for (i = 0; i < E; i++) if (!(be && be[i]) && !(bv && (bv[g.edges[i][0]] || bv[g.edges[i][1]]))) eAlive++;
+      for (i = 0; i < lv.length; i++) { var d = A.off[lv[i] + 1] - A.off[lv[i]]; degs.push(d); while (dh.length <= d) dh.push(0); dh[d]++; }
+      var dist = sw.hist.slice(1), pairs = sum(dist), meanD = 0; for (k = 0; k < dist.length; k++) meanD += (k + 1) * dist[k]; meanD = pairs ? meanD / pairs : 0;
+      var cs = components(g, bv, be), diam = dist.length, eccv = [];
+      for (i = 0; i < lv.length; i++) if (sw.ecc[lv[i]] >= 0) eccv.push(sw.ecc[lv[i]]);
+      var eh = []; for (i = 0; i < eccv.length; i++) { while (eh.length <= eccv[i]) eh.push(0); eh[eccv[i]]++; }
+      var radius = eccv.length ? minOf(eccv) : 0, kinds = G_kinds(g, bv, be);
+      var el = []; for (i = 0; i < E; i++) if (!(be && be[i]) && !(bv && (bv[g.edges[i][0]] || bv[g.edges[i][1]]))) el.push(sw.edge[i]);
+      var vl = []; for (i = 0; i < lv.length; i++) vl.push(sw.vertex[lv[i]]);
+      var chMax = 0; for (i = 0; i < sw.channel.length; i++) if (sw.channel[i] > chMax) chMax = sw.channel[i];
+      var eMean = el.length ? sum(el) / el.length : 0, eMax = el.length ? maxOf(el) : 0, sortedE = el.slice().sort(function (a, b) { return b - a; }), top = Math.max(1, Math.ceil(el.length * 0.1)), topShare = sum(el) > 0 ? sum(sortedE.slice(0, top)) / sum(el) : 0;
+      var vMean = vl.length ? sum(vl) / vl.length : 0, vMax = vl.length ? maxOf(vl) : 0;
+      var cl = clustering(g, bv, be);
+      return {
+        N: M, E: eAlive, faultsV: countOf(bv, N), faultsE: countOf(be, E), sampled: sw.sampled, sources: sw.sources,
+        degree: { hist: dh, min: degs.length ? minOf(degs) : 0, max: degs.length ? maxOf(degs) : 0, mean: degs.length ? sum(degs) / degs.length : 0, regular: degs.length ? minOf(degs) === maxOf(degs) : true },
+        distance: { hist: dist, pairs: pairs, mean: meanD, diameter: diam, connected: cs.count <= 1, comps: cs.count, giant: cs.giant },
+        ecc: { hist: eh, radius: radius, diameter: eccv.length ? maxOf(eccv) : 0 },
+        kinds: kinds,
+        vertexLoad: { values: vl, bins: bins(vl, 12), mean: vMean, max: vMax, ratio: vMean > 0 ? vMax / vMean : 0, uniform: bins(vl, 12).uniform },
+        linkLoad: { values: el, bins: bins(el, 12), mean: eMean, max: eMax, ratio: eMean > 0 ? eMax / eMean : 0, gini: gini(el), topShare: topShare, uniform: bins(el, 12).uniform, channelMax: chMax, bound: chMax > 0 ? 1 / chMax : Infinity },
+        clustering: { mean: cl.mean, triangles: cl.triangles, any: cl.any, bins: cl.any ? bins(cl.values, 10) : null },
+        reach: sw.reach, vertex: sw.vertex, edge: sw.edge, channel: sw.channel, ms: now() - t0
+      };
+    }
+    function G_kinds(g, bv, be) {
+      var c = [], i, nm = g.kinds || [{ name: 'edge' }];
+      for (i = 0; i < nm.length; i++) c.push({ name: nm[i].name, count: 0 });
+      for (i = 0; i < g.E; i++) {
+        if (be && be[i]) continue; var ed = g.edges[i]; if (bv && (bv[ed[0]] || bv[ed[1]])) continue;
+        var kd = ed[2] || 0; while (c.length <= kd) c.push({ name: 'type ' + c.length, count: 0 }); c[kd].count++;
+      }
+      return c.filter(function (x, idx) { return x.count > 0 || idx < nm.length; });
+    }
+
+    /* ------------------------------------------------------------ the Moore bound: why the diameter is what it is */
+    function mooreMax(d, D) { if (d < 1) return 1; if (d === 1) return D >= 1 ? 2 : 1; if (d === 2) return 1 + 2 * D; return 1 + d * (Math.pow(d - 1, D) - 1) / (d - 2); }
+    function mooreAt(d, k) { return k === 0 ? 1 : d <= 2 ? (d === 2 ? 2 : (k === 1 ? 1 : 0)) : d * Math.pow(d - 1, k - 1); }
+    function mooreMinDiameter(N, d) { var D = 0; if (N <= 1) return 0; if (d < 2) return N <= 2 ? 1 : Infinity; while (mooreMax(d, D) < N && D < 1e4) D++; return D; }
+    /* smallest possible mean distance of N vertices with degree d (the levels of the ideal tree filled in order) */
+    function mooreMean(N, d) {
+      var left = N - 1, k = 1, s = 0;
+      while (left > 0 && k < 1e4) { var c = Math.min(left, mooreAt(d, k)); if (c <= 0) return Infinity; s += k * c; left -= c; k++; }
+      return N > 1 ? s / (N - 1) : 0;
+    }
+
+    /* ------------------------------------------------------------ one parameter swept: how the family scales */
+    function scaling(id, params, o) {
+      o = o || {};
+      var d = Net.REG[id]; if (!d || id === 'custom' || !d.params.length) return null;
+      var q = null, i; for (i = 0; i < d.params.length; i++) if (d.params[i].k === 'n') q = d.params[i]; if (!q) q = d.params[0];
+      var cur = Net.normalize(id, params || {}), cap = o.maxN || 1100, rows = [], v, step = q.step || 1, count = 0;
+      for (v = q.min; v <= q.max && count < 80; v += step) {
+        count++;
+        var p = {}, kx; for (kx in cur) p[kx] = cur[kx]; p[q.k] = v; p = Net.normalize(id, p);
+        if (p[q.k] !== v) continue;
+        var n; try { n = d.size(p); } catch (e) { continue; }
+        if (!(n >= 2)) continue; if (n > cap && v > cur[q.k]) break; if (n > cap) continue;
+        var gg; try { gg = Net.build(id, p); } catch (e2) { continue; }
+        var m = Net.metrics(gg);
+        rows.push({ value: v, N: m.N, E: m.E, deg: m.maxDeg, minDeg: m.minDeg, diameter: m.diameter, avg: m.avg, cost: m.maxDeg * m.diameter,
+          mooreD: mooreMinDiameter(m.N, m.maxDeg), mooreAvg: mooreMean(m.N, m.maxDeg), current: v === cur[q.k] });
+        if (o.progress) o.progress({ value: v });
+      }
+      return { id: id, param: q.k, label: q.label, rows: rows, currentValue: cur[q.k] };
+    }
+
+    /* how the traffic divides over the kinds of link (a dimension, a layer): links, load per link and share of all traffic */
+    function kindLoad(g, desc, o) {
+      o = o || {};
+      var bv = o.bv, be = o.be, rows = G_kinds(g, bv, be), tot = 0, i;
+      rows.forEach(function (r) { r.load = 0; r.max = 0; });
+      for (i = 0; i < g.E; i++) {
+        if (be && be[i]) continue; var ed = g.edges[i]; if (bv && (bv[ed[0]] || bv[ed[1]])) continue;
+        var k = ed[2] || 0, x = desc.edge[i]; tot += x; if (rows[k]) { rows[k].load += x; if (x > rows[k].max) rows[k].max = x; }
+      }
+      rows.forEach(function (r) { r.mean = r.count ? r.load / r.count : 0; r.share = tot > 0 ? r.load / tot : 0; });
+      var means = rows.filter(function (r) { return r.count; }).map(function (r) { return r.mean; });
+      return { rows: rows, even: means.length < 2 || (maxOf(means) - minOf(means)) <= 1e-9 * Math.max(1, maxOf(means)) };
+    }
+
+    /* ------------------------------------------------------------ critical elements */
+    /* The vertices and links that matter most: ranked by the share of shortest paths through them, each with what the network
+       loses when it fails. Regular, symmetric networks have no such elements and the result says so (`uniform`). */
+    function critical(g, desc, o) {
+      o = o || {};
+      var bv = o.bv, be = o.be, top = o.top || 10, E = g.E, i;
+      var art = articulation(g, bv, be), base = pathStats(g, bv, be, { sources: o.sources || 120, seed: 11 });
+      var lv = live(g, bv), vs = lv.slice().sort(function (a, b) { return desc.vertex[b] - desc.vertex[a] || a - b; });
+      var le = []; for (i = 0; i < E; i++) if (!(be && be[i]) && !(bv && (bv[g.edges[i][0]] || bv[g.edges[i][1]]))) le.push(i);
+      le.sort(function (a, b) { return desc.edge[b] - desc.edge[a] || a - b; });
+      function impact(st) { return { share: st.share, reach: st.reach, cut: 1 - st.reach, mean: st.mean, diameter: st.diameter, connected: st.connected, dMean: st.mean != null && base.mean ? (st.mean - base.mean) / base.mean : null, dDiam: st.diameter - base.diameter }; }
+      var maxI = o.impactFor || 40, vlist = [], elist = [];
+      var vUniform = desc.vertexLoad.uniform || desc.vertexLoad.ratio < 1.0001, eUniform = desc.linkLoad.uniform || desc.linkLoad.ratio < 1.0001;
+      var vTake = vUniform ? Math.min(3, vs.length) : Math.min(top, vs.length), eTake = eUniform ? Math.min(3, le.length) : Math.min(top, le.length);
+      for (i = 0; i < vTake; i++) {
+        var v = vs[i], b2 = new Uint8Array(g.N); if (bv) b2.set(bv); b2[v] = 1;
+        vlist.push({ v: v, load: desc.vertex[v], impact: i < maxI ? impact(pathStats(g, b2, be, { sources: o.sources || 120, seed: 11 })) : null });
+      }
+      for (i = 0; i < eTake; i++) {
+        var e = le[i], e2 = new Uint8Array(E); if (be) e2.set(be); e2[e] = 1;
+        elist.push({ e: e, u: g.edges[e][0], w: g.edges[e][1], load: desc.edge[e], impact: i < maxI ? impact(pathStats(g, bv, e2, { sources: o.sources || 120, seed: 11 })) : null });
+      }
+      var sortedLoads = []; for (i = 0; i < le.length; i++) sortedLoads.push(desc.edge[le[i]]);
+      var curve = [], step = Math.max(1, Math.floor(sortedLoads.length / 120)), cum = 0, tot = sum(sortedLoads);
+      for (i = 0; i < sortedLoads.length; i++) { cum += sortedLoads[i]; if (i % step === 0 || i === sortedLoads.length - 1) curve.push({ rank: (i + 1) / sortedLoads.length, load: sortedLoads[i], cum: tot > 0 ? cum / tot : 0 }); }
+      return {
+        cutVertices: art.cutVertices, bridges: art.bridges, base: base, vertices: vlist, links: elist, vertexUniform: vUniform, linkUniform: eUniform,
+        curve: curve, minDegree: desc.degree.min, bound: desc.linkLoad.bound, topShare: desc.linkLoad.topShare
+      };
+    }
+
+    /* ------------------------------------------------------------ failure and attack curves */
+    function checkpoints(K, steps) {
+      var set = {}, i, first = Math.min(K, 12);
+      for (i = 0; i <= first; i++) set[i] = 1;
+      var rest = Math.max(1, steps - first);
+      for (i = 1; i <= rest; i++) set[Math.round(first + (K - first) * i / rest)] = 1;
+      set[K] = 1;
+      return Object.keys(set).map(Number).sort(function (a, b) { return a - b; });
+    }
+    /* picks the next element to fail; the three adversaries of the curves and of the live monitor */
+    function makePicker(g, element, strategy, rnd, rank, bv, be) {
+      var total = element === 'link' ? g.E : g.N, order = null, pos = 0, target = -1, i;
+      function alive(id) { return element === 'link' ? !be[id] && !bv[g.edges[id][0]] && !bv[g.edges[id][1]] : !bv[id]; }
+      if (strategy === 'random') {
+        order = new Array(total); for (i = 0; i < total; i++) order[i] = i;
+        for (i = total - 1; i > 0; i--) { var j = Math.floor(rnd() * (i + 1)), t = order[i]; order[i] = order[j]; order[j] = t; }
+      }
+      function liveDeg(v) { var d = 0, a = g.adj[v], ie = g.inc[v], j; for (j = 0; j < a.length; j++) if (!bv[a[j]] && !be[ie[j]]) d++; return d; }
+      return function next() {
+        var best = -1, bd, id;
+        if (strategy === 'random') { while (pos < order.length && !alive(order[pos])) pos++; return pos < order.length ? order[pos++] : -1; }
+        if (strategy === 'hubs') {
+          if (element === 'vertex') {
+            for (id = 0; id < g.N; id++) { if (bv[id]) continue; var d = liveDeg(id); if (best < 0 || d > bd || (d === bd && rank.vertex[id] > rank.vertex[best] + 1e-12)) { best = id; bd = d; } }
+          } else {
+            for (id = 0; id < g.E; id++) { if (!alive(id)) continue; if (best < 0 || rank.edge[id] > rank.edge[best] + 1e-12) best = id; }
+          }
+          return best;
+        }
+        /* isolate: pick the weakest vertex and cut it off, one neighbour (or link) at a time */
+        if (target < 0 || liveDeg(target) === 0 || bv[target]) {
+          target = -1; bd = Infinity;
+          for (id = 0; id < g.N; id++) { if (bv[id]) continue; var d2 = liveDeg(id); if (d2 > 0 && d2 < bd) { bd = d2; target = id; } }
+          if (target < 0) return -1;
+        }
+        var a = g.adj[target], ie = g.inc[target], jj;
+        for (jj = 0; jj < a.length; jj++) {
+          if (be[ie[jj]] || bv[a[jj]]) continue;
+          return element === 'link' ? ie[jj] : a[jj];
+        }
+        return -1;
+      };
+    }
+    var ATTACKS = ['random', 'hubs', 'isolate'];
+    function attack(g, o, progress) {
+      o = o || {};
+      var t0 = now(), element = o.element === 'link' ? 'link' : 'vertex', N = g.N, E = g.E, pre = { v: countOf(o.bv, N), e: countOf(o.be, E) }, total = element === 'link' ? E - pre.e : N - pre.v;
+      var K = Math.max(1, Math.min(total - 2, Math.floor(total * (o.maxFrac || (element === 'link' ? 0.6 : 0.5))))), steps = o.steps || 28, cps = checkpoints(K, steps);
+      var strategies = (o.strategies || ATTACKS).filter(function (s) { return ATTACKS.indexOf(s) >= 0; }), trials = Math.max(1, o.trials || 6), nsrc = o.sources || (N > 1500 ? 14 : N > 400 ? 24 : 40);
+      var d0 = o.desc || describe(g, { sources: Math.min(N, 200), seed: 3 }), base = pathStats(g, o.bv || null, o.be || null, { sources: nsrc, seed: 21 });
+      var res = { element: element, total: total, pre: pre, K: K, checkpoints: cps, base: base, strategies: {}, sources: nsrc, exactSmall: N <= 120 };
+      var done = 0, work = 0; strategies.forEach(function (s) { work += s === 'random' ? trials : 1; });
+      strategies.forEach(function (strat) {
+        var runs = strat === 'random' ? trials : 1, acc = { share: [], reach: [], mean: [], diam: [] }, splits = [], halves = [], r, c;
+        for (r = 0; r < runs; r++) {
+          var bv = o.bv ? new Uint8Array(o.bv) : new Uint8Array(N), be = o.be ? new Uint8Array(o.be) : new Uint8Array(E), rnd = rng((o.seed || 17) + r * 7919 + strat.length), next = makePicker(g, element, strat, rnd, d0, bv, be), removed = 0, split = -1, half = -1, series = { share: [], reach: [], mean: [], diam: [] };
+          for (c = 0; c < cps.length; c++) {
+            var target = cps[c], ok = true;
+            while (removed < target) {
+              var pick = next(); if (pick < 0) { ok = false; break; }
+              if (element === 'link') be[pick] = 1; else bv[pick] = 1; removed++;
+              if (split < 0 && removed <= 64 && removed < target) { if (components(g, bv, be).count > 1) split = removed; }
+            }
+            var st = pathStats(g, bv, be, { sources: nsrc, seed: 33 + c });
+            if (split < 0 && !st.connected) split = removed;
+            if (half < 0 && st.share < 0.5) half = removed;
+            series.share.push(st.share); series.reach.push(st.reach); series.mean.push(st.mean); series.diam.push(st.diameter);
+            if (!ok) { for (var rest = c + 1; rest < cps.length; rest++) { series.share.push(st.share); series.reach.push(st.reach); series.mean.push(st.mean); series.diam.push(st.diameter); } break; }
+          }
+          ['share', 'reach', 'mean', 'diam'].forEach(function (k) { acc[k].push(series[k]); });
+          splits.push(split); halves.push(half);
+          done++; if (progress) progress({ done: done, total: work, strategy: strat });
+        }
+        function agg(key) {
+          var out = { mean: [], lo: [], hi: [] }, i;
+          for (i = 0; i < cps.length; i++) {
+            var vals = acc[key].map(function (a) { return a[i]; }).filter(function (x) { return x != null; });
+            if (!vals.length) { out.mean.push(null); out.lo.push(null); out.hi.push(null); continue; }
+            out.mean.push(sum(vals) / vals.length); out.lo.push(minOf(vals)); out.hi.push(maxOf(vals));
+          }
+          return out;
+        }
+        function thr(list) { var f = list.filter(function (x) { return x >= 0; }); return { value: f.length ? sum(f) / f.length : -1, hit: f.length, of: list.length, min: f.length ? minOf(f) : -1 }; }
+        res.strategies[strat] = { runs: runs, share: agg('share'), reach: agg('reach'), mean: agg('mean'), diam: agg('diam'), split: thr(splits), half: thr(halves) };
+      });
+      res.ms = now() - t0;
+      return res;
+    }
+
+    /* ------------------------------------------------------------ exported pieces and engine jobs */
+    I.util = { bins: bins, gini: gini, sampleIndices: sampleIndices, adjacency: adjacency, live: live, countOf: countOf, sum: sum, maxOf: maxOf, minOf: minOf };
+    I.sweep = sweep; I.components = components; I.pathStats = pathStats; I.clustering = clustering; I.articulation = articulation;
+    I.describe = describe; I.critical = critical; I.attack = attack; I.kindLoad = kindLoad; I.scaling = scaling; I.makePicker = makePicker; I.ATTACKS = ATTACKS;
+    I.moore = { max: mooreMax, at: mooreAt, minDiameter: mooreMinDiameter, mean: mooreMean };
+    I.version = '1.2.0';
+
+    var JOBS = {
+      'ins.describe': function (g, a) { return slim(describe(g, a.opts)); },
+      'ins.critical': function (g, a) { var o = a.opts || {}, d = describe(g, { bv: o.bv, be: o.be, sources: o.dsources }); return critical(g, d, o); },
+      'ins.attack': function (g, a, p) { return attack(g, a.opts, p); },
+      'ins.scaling': function (g, a, p) { return scaling(a.id, a.params, { maxN: a.maxN, progress: p }); }
+    };
+    /* the large per-vertex arrays stay out of messages that only need the summary; `keep` asks for them */
+    function slim(d) { return d; }
+    var baseRunJob = Net.runJob;
+    Net.runJob = function (name, args, progress) {
+      if (JOBS[name]) return JOBS[name](name === 'ins.scaling' ? null : Net.fromSpec(args.spec), args, progress);
+      return baseRunJob(name, args, progress);
+    };
+    I.JOBS = JOBS;
+  }
+  if (typeof module === 'object' && module.exports) module.exports = install;
+  else { root.Insight = root.Insight || {}; install(root.Net, root.Insight); }
+})(typeof self !== 'undefined' ? self : this);
