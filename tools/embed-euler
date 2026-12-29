@@ -1,0 +1,20 @@
+#!/usr/bin/env node
+'use strict';
+/* Copies lib/euler.js into the two places that hold the engine: lib/engine.bundle.js (used by the library) and
+   lib/studio.html (used by the page and its workers). Run it again after changing the source: the earlier copy is
+   replaced.   node tools/embed-euler.js                                                                        */
+const fs = require('fs'), path = require('path');
+const lib = path.join(__dirname, '..', 'lib');
+const code = fs.readFileSync(path.join(lib, 'euler.js'), 'utf8').replace(/\s+$/, '') + '\n';
+if (/<\/script/i.test(code)) throw new Error('lib/euler.js contains </script>');
+const block = '/* eulerian:begin */\n' + code + '/* eulerian:end */\n\n';
+const anchor = '/* Interconnect Studio — plug-in networks (';
+
+for (const file of ['engine.bundle.js', 'studio.html']) {
+  const full = path.join(lib, file);
+  let text = fs.readFileSync(full, 'utf8').replace(/\/\* eulerian:begin \*\/\n[\s\S]*?\/\* eulerian:end \*\/\n\n/, '');
+  const i = text.indexOf(anchor);
+  if (i < 0 || text.indexOf(anchor, i + 1) >= 0) throw new Error(file + ': the insertion point was not found exactly once');
+  fs.writeFileSync(full, text.slice(0, i) + block + text.slice(i));
+  console.log('updated lib/' + file);
+}
