@@ -1,0 +1,22 @@
+# Node dependencies
+node_modules/
+
+# Environment and local configuration
+.env
+.env.*
+!.env.example
+
+# Generated figures, charts, and build logs
+figures/
+charts/
+build-log.txt
+
+# Logs and temporary files
+*.log
+npm-debug.log*
+
+# Operating-system and editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
